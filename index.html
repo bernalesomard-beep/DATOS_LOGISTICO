@@ -2700,10 +2700,14 @@ async function cargarInfo() {
     const csv = await fetchCSVCached(CONFIG.URL_INFO);
     const rows = parseCSV(csv);
     if (rows.length < 2) { datosInfo=[]; renderTablaProductos([]); return; }
+    if(!datosSheet2.length){ try{ await cargarSheet2(); }catch(e){} }
     infoHeaders = rows[0].map(h=>(h||'').trim());
+    const _estatusVirtual = !infoHeaders.some(_esEstatus);
+    if(_estatusVirtual) infoHeaders.push('ESTATUS');   // la hoja aún no la tiene: se calcula aquí
     datosInfo = rows.slice(1).filter(r=>r.some(c=>c&&c.trim())).map(r=>{
       const o={}; infoHeaders.forEach((h,i)=>o[h]=(r[i]||'').trim()); return o;
     });
+    if(_estatusVirtual) datosInfo.forEach(d=>{ d['ESTATUS']=_estatusDe(d); });
     infoFiltradas = datosInfo;
     const iRef = infoHeaders.find(h=>h.toUpperCase().includes('REFERENCIA'))||infoHeaders[0];
     const iCod = infoHeaders.find(h=>h.toUpperCase().includes('CÓDIGO')||h.toUpperCase().includes('CODIGO')||h.toUpperCase().includes('PRODUCT'))||infoHeaders[3];
@@ -2718,9 +2722,22 @@ async function cargarInfo() {
 
 // ── ESTATUS (hoja INFO) ─────────────────────────────
 const _esEstatus = h => String(h||'').trim().toUpperCase()==='ESTATUS';
+// Claves "REFERENCIA||CODIGO" que ya tienen datos logísticos en la hoja DATOS
+let _cdCache={ref:null,len:-1,set:new Set()};
+function _clavesCreadas(){
+  if(_cdCache.ref!==datosSheet2||_cdCache.len!==datosSheet2.length){
+    _cdCache={ref:datosSheet2,len:datosSheet2.length,
+      set:new Set(datosSheet2.map(r=>(r.REFERENCIA||'').trim()+'||'+(r.CODIGO||'').trim()))};
+  }
+  return _cdCache.set;
+}
+// CREADO si la columna ESTATUS de INFO lo dice O si esa referencia+código ya existe en DATOS.
+// Así funciona aunque la columna ESTATUS no exista todavía o el CSV publicado vaya atrasado.
 function _estatusDe(d){
-  const h=infoHeaders.find(_esEstatus); if(!h) return null;
-  return (String(d[h]||'').trim().toUpperCase()==='CREADO') ? 'CREADO' : 'NO CREADO';
+  const h=infoHeaders.find(_esEstatus);
+  if(h && String(d[h]||'').trim().toUpperCase()==='CREADO') return 'CREADO';
+  const c=_prodCols();
+  return _clavesCreadas().has((d[c.ref]||'').trim()+'||'+(d[c.cod]||'').trim()) ? 'CREADO' : 'NO CREADO';
 }
 function celdaProducto(h,d){
   const v=String(d[h]||'').trim();
@@ -2734,7 +2751,6 @@ function celdaProducto(h,d){
 function actualizarContadoresEstatus(datos){
   const a=document.getElementById('countProdCreado'), b=document.getElementById('countProdNoCreado');
   if(!a||!b) return;
-  if(!infoHeaders.some(_esEstatus)){ a.classList.add('hidden'); b.classList.add('hidden'); return; }
   const cre=datos.filter(d=>_estatusDe(d)==='CREADO').length;
   a.textContent=cre+' CREADOS'; b.textContent=(datos.length-cre)+' NO CREADOS';
   a.classList.remove('hidden'); b.classList.remove('hidden');
@@ -2868,7 +2884,6 @@ function _itemNC(d){ const c=_prodCols(); return {referencia:(d[c.ref]||'').trim
 function abrirEliminarNoCreados(){
   const sel=[...document.querySelectorAll('.chk-prod:checked')].map(ch=>datosInfo[+ch.dataset.idx]).filter(Boolean);
   if(!sel.length){ toast('Marca con el checkbox los productos que quieres eliminar','error'); return; }
-  if(!infoHeaders.some(_esEstatus)){ toast('La hoja INFO aún no tiene la columna ESTATUS. Ejecuta sincronizarEstatusInfo en Apps Script.','error'); return; }
   const nc=sel.filter(d=>_estatusDe(d)!=='CREADO'), cre=sel.length-nc.length;
   if(!nc.length){ toast('Los productos marcados ya están CREADO. Solo se eliminan los NO CREADO.','error'); return; }
   _abrirModalNC(nc.map(_itemNC), nc.length+' producto(s) NO CREADO',
