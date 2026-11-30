@@ -177,7 +177,7 @@
       <span id="statusSheet1" class="text-xs bg-white/10 px-3 py-1 rounded-full border border-white/20 flex items-center gap-1">
         <span class="material-symbols-outlined text-[14px]">cloud_off</span> Sin conexión
       </span>
-      <button onclick="cargarDatos()" class="bg-white/10 hover:bg-white/20 text-on-primary px-4 py-2 rounded-lg text-body-sm font-bold flex items-center gap-2 border border-white/20 transition-all">
+      <button onclick="refrescarTodo()" class="bg-white/10 hover:bg-white/20 text-on-primary px-4 py-2 rounded-lg text-body-sm font-bold flex items-center gap-2 border border-white/20 transition-all">
         <span class="material-symbols-outlined text-[18px]">refresh</span>Actualizar
       </button>
       <!-- Botón notificaciones -->
@@ -1159,6 +1159,10 @@ function getEl(id) {
 
 // Cache de fetch por URL con TTL de 5 minutos
 const _fetchCache = {};
+// Último CSV que cada carga aplicó (para saber si hay algo nuevo en la hoja)
+let _csvSheet1=null, _csvSheet2=null, _csvInfo=null;
+// Códigos guardados en esta sesión: se consideran registrados aunque el CSV publicado aún no los refleje
+const _guardadosLocal = new Set();
 async function fetchCSVCached(url) {
   const now = Date.now();
   if (_fetchCache[url] && (now - _fetchCache[url].ts) < 300000) {
@@ -1241,12 +1245,26 @@ async function cargarDatos() {
     await Promise.all([cargarSheet1(), cargarSheet2(), cargarCuenta(), cargarMarca()]);
     actualizarStatus('Conectado · ' + new Date().toLocaleTimeString('es-PE'), true);
     actualizarBadgeNotif();
+    return true;
   } catch(e) {
     actualizarStatus('Error de conexión', false);
     toast('Error al cargar datos: ' + e.message, 'error');
+    return false;
   } finally {
     mostrarOverlay(false);
   }
+}
+
+// Botón "Actualizar": descarta toda copia guardada y vuelve a leer las hojas
+async function refrescarTodo() {
+  Object.keys(_fetchCache).forEach(k => delete _fetchCache[k]);
+  const ok = await cargarDatos();
+  try {
+    if (_seccionCargada.productos)   await cargarInfo(true);
+    if (_seccionCargada.dimensiones) await cargarDatos_dim();
+    if (_seccionCargada.historial)   await cargarRegistro();
+  } catch(e) {}
+  if (ok) toast('Datos actualizados', 'success');
 }
 
 // ══════════════════════════════════════════════════
@@ -1254,6 +1272,7 @@ async function cargarDatos() {
 // ══════════════════════════════════════════════════
 async function cargarSheet1() {
   const csv  = await fetchCSVCached(CONFIG.URL_SHEET1);
+  _csvSheet1 = csv;
   const rows = parseCSV(csv);
   if (rows.length < 2) return;
 
@@ -1323,6 +1342,7 @@ async function cargarSheet1() {
 async function cargarSheet2() {
   try {
     const csv  = await fetchCSVCached(CONFIG.URL_SHEET2);
+    _csvSheet2 = csv;
     const rows = parseCSV(csv);
     if (rows.length < 2) { datosSheet2=[]; renderTablaResultados([]); return; }
 
@@ -2054,9 +2074,14 @@ async function guardarRegistro() {
       toast(json.msg||'Guardado correctamente','success');
       modoEdicion = false;
       limpiarFormulario();
+      // El código ya no está pendiente: se refleja al instante, sin esperar al CSV publicado
+      _guardadosLocal.add(normalizarCodigo(payload.codigo));
+      actualizarBadgeNotif();
       // Invalidar cache de Sheet2 y recargar tabla de inmediato
       delete _fetchCache[CONFIG.URL_SHEET2];
       setTimeout(()=>cargarSheet2(), 800);
+      // Google tarda unos segundos en publicar: se vuelve a comprobar para no quedarse con datos viejos
+      [6000,20000].forEach(ms=>setTimeout(()=>sincronizarPendientes(true), ms));
     } else toast('Error: '+json.msg,'error');
   } catch(e) { toast('Error de conexión con Apps Script','error'); }
   finally { mostrarOverlay(false); }
@@ -2115,7 +2140,11 @@ async function confirmarEliminar() {
     const res  = await fetch(CONFIG.APPS_SCRIPT_URL,{method:'POST',body:JSON.stringify({action:'delete',referencia:ref,codigo:cod})});
     const json = await res.json();
     toast(json.ok?'Registro eliminado':'Error: '+json.msg, json.ok?'success':'error');
-    if(json.ok) { delete _fetchCache[CONFIG.URL_SHEET2]; setTimeout(()=>cargarSheet2(),800); }
+    if(json.ok) {
+      _guardadosLocal.delete(normalizarCodigo(cod));
+      delete _fetchCache[CONFIG.URL_SHEET2]; setTimeout(()=>cargarSheet2(),800);
+      [6000,20000].forEach(ms=>setTimeout(()=>sincronizarPendientes(true), ms));
+    }
   } catch(e){ toast('Error de conexión','error'); }
   finally { mostrarOverlay(false); }
 }
@@ -2165,11 +2194,17 @@ async function validarPinEliminarProd() {
 //  FETCH + CSV
 // ══════════════════════════════════════════════════
 async function fetchCSV(url) {
+  // parámetro "_" distinto en cada llamada: evita que el navegador o Google devuelvan una copia vieja
+  const fresco = url + (url.includes('?')?'&':'?') + '_=' + Date.now();
   try {
-    const r = await fetch(url,{cache:'no-store'});
+    const r = await fetch(fresco,{cache:'no-store'});
     if(r.ok) return await r.text();
   } catch(_){}
-  const r2 = await fetch('https://corsproxy.io/?'+encodeURIComponent(url),{cache:'no-store'});
+  try {
+    const r0 = await fetch(url,{cache:'no-store'});
+    if(r0.ok) return await r0.text();
+  } catch(_){}
+  const r2 = await fetch('https://corsproxy.io/?'+encodeURIComponent(fresco),{cache:'no-store'});
   if(!r2.ok) throw new Error('No se pudo obtener datos');
   return await r2.text();
 }
@@ -2337,7 +2372,7 @@ function calcularPendientes() {
     const ref    = (item.referencia||'').trim();
     const cuenta = (item.cuenta||'Sin cuenta asignada').trim() || 'Sin cuenta asignada';
     if (!cod || !ref) return;
-    if (registrados.has(cod)) return; // ya registrado en DATOS
+    if (registrados.has(cod) || _guardadosLocal.has(cod)) return; // ya registrado en DATOS
 
     if (!pendientes[cuenta]) pendientes[cuenta] = {};
     if (!pendientes[cuenta][ref]) pendientes[cuenta][ref] = [];
@@ -2562,8 +2597,8 @@ const buscarMultiDrop = debounce(function(q) {
   renderListMulti('listFiltroXimpkd1', filtrados, st.selected);
 }, 200);
 
-function actualizarBadgeNotif() {
-  const data = calcularPendientes();
+function actualizarBadgeNotif() { _aplicarPendientes(calcularPendientes()); }
+function _aplicarPendientes(data) {
   _notifData = data;
   let total = 0;
   Object.values(data).forEach(refs => {
@@ -2582,6 +2617,85 @@ function actualizarBadgeNotif() {
 //  NAVEGACIÓN ENTRE SECCIONES
 // ══════════════════════════════════════════════════
 let seccionActual = 'tablero';
+// ══════════════════════════════════════════════════
+//  SINCRONIZACIÓN AUTOMÁTICA (sin recargar la página)
+//  - Cada POLL_MS y al volver a la pestaña: revisa si hay códigos nuevos por registrar.
+//  - Actualiza el contador (campana) y el modal si está abierto, sin tocar lo que el usuario esté haciendo.
+//  - Tablero / Productos solo se redibujan si el usuario no está trabajando en ellos.
+// ══════════════════════════════════════════════════
+const POLL_MS = 60000;
+let _pollBusy=false, _pollU1=null, _pollU2=null;
+
+function _contarPend(d){ let t=0; Object.values(d).forEach(r=>Object.values(r).forEach(c=>{t+=c.length;})); return t; }
+
+// Misma lógica que calcularPendientes(), pero desde el CSV recién descargado (sin tocar tablas)
+function _pendientesDesdeCSV(c1,c2){
+  const out={}, r1=parseCSV(c1), r2=parseCSV(c2);
+  if(r1.length<2) return out;
+  const reg=new Set(_guardadosLocal);
+  if(r2.length>1){
+    const h2=r2[0].map(x=>(x||'').trim().toUpperCase());
+    const j=h2.findIndex(x=>x.includes('CÓDIGO')||x.includes('CODIGO')||x.includes('PRODUCT'));
+    if(j>=0) r2.slice(1).forEach(r=>{ const v=normalizarCodigo((r[j]||'').trim()); if(v) reg.add(v); });
+  }
+  const h1=r1[0].map(x=>(x||'').trim().toUpperCase());
+  const iRef=h1.findIndex(x=>x.includes('REFERENCIA')), iCue=h1.findIndex(x=>x.includes('CUENTA'));
+  const iCod=h1.findIndex(x=>x.includes('CÓDIGO')||x.includes('CODIGO')||x.includes('PRODUCT'));
+  r1.slice(1).filter(r=>r[iRef]&&r[iRef].trim()).forEach(r=>{
+    const cod=normalizarCodigo(r[iCod]), ref=(r[iRef]||'').trim();
+    const cuenta=((iCue>=0?r[iCue]:'')||'Sin cuenta asignada').trim()||'Sin cuenta asignada';
+    if(!cod||!ref||reg.has(cod)) return;
+    ((out[cuenta]=out[cuenta]||{})[ref]=out[cuenta][ref]||[]);
+    if(!out[cuenta][ref].includes(cod)) out[cuenta][ref].push(cod);
+  });
+  return out;
+}
+
+function _formularioLibre(){
+  return !referenciaSeleccionada && !codigoSeleccionado && !modoEdicion
+      && !filtroRefSeleccionada && !filtroCodSeleccionado && !(getEl('globalSearch')?.value);
+}
+
+async function sincronizarPendientes(forzar){
+  if(_pollBusy) return;
+  if(document.hidden && !forzar) return;
+  _pollBusy=true;
+  try{
+    const [c1,c2]=await Promise.all([fetchCSV(CONFIG.URL_SHEET1), fetchCSV(CONFIG.URL_SHEET2)]);
+
+    // 1) Contador de pendientes y modal
+    if(forzar || c1!==_pollU1 || c2!==_pollU2){
+      _pollU1=c1; _pollU2=c2;
+      const pend=_pendientesDesdeCSV(c1,c2);
+      const antes=_contarPend(_notifData), ahora=_contarPend(pend);
+      if(ahora!==antes || JSON.stringify(pend)!==JSON.stringify(_notifData)){
+        _aplicarPendientes(pend);
+        if(getEl('modalNotif').style.display==='flex') renderNotif(getEl('notifBuscar').value||'');
+        if(ahora>antes) toast('Hay '+(ahora-antes)+' código(s) nuevo(s) por registrar','info');
+      }
+    }
+
+    // 2) Tablas: solo si hay datos nuevos y el usuario no está en medio de algo
+    const ahoraMs=()=>Date.now();
+    if(forzar && c2!==_csvSheet2){
+      _fetchCache[CONFIG.URL_SHEET2]={data:c2,ts:ahoraMs()};
+      await cargarSheet2();
+    }
+    if(c1!==_csvSheet1 && _formularioLibre()){
+      _fetchCache[CONFIG.URL_SHEET1]={data:c1,ts:ahoraMs()};
+      await cargarSheet1(); filtrarTablaLineas(); _poblarDropCodTodos();
+    }
+    const modalProdAbierto=document.getElementById('modalElimNC')?.style.display==='flex'||document.getElementById('modalSubir')?.style.display==='flex';
+    if(_seccionCargada.productos && c1!==_csvInfo && !modalProdAbierto && !document.querySelector('.chk-prod:checked')){
+      _fetchCache[CONFIG.URL_INFO]={data:c1,ts:ahoraMs()};
+      await cargarInfo(true);
+    }
+  }catch(e){ /* sin conexión momentánea: se reintenta en el próximo ciclo */ }
+  finally{ _pollBusy=false; }
+}
+setInterval(()=>sincronizarPendientes(false), POLL_MS);
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden) sincronizarPendientes(false); });
+
 const SECCIONES = ['tablero','productos','dimensiones','historial','marca','cuenta'];
 
 function cambiarSeccion(sec) {
@@ -2694,10 +2808,11 @@ function getMultiSel(wrapId) { return dropState[wrapId]?.selected || new Set(); 
 // ══════════════════════════════════════════════════
 //  PRODUCTOS — Hoja INFO
 // ══════════════════════════════════════════════════
-async function cargarInfo() {
-  mostrarOverlay(true);
+async function cargarInfo(silencioso) {
+  if(!silencioso) mostrarOverlay(true);
   try {
     const csv = await fetchCSVCached(CONFIG.URL_INFO);
+    _csvInfo = csv;
     const rows = parseCSV(csv);
     if (rows.length < 2) { datosInfo=[]; renderTablaProductos([]); return; }
     if(!datosSheet2.length){ try{ await cargarSheet2(); }catch(e){} }
@@ -2713,11 +2828,17 @@ async function cargarInfo() {
     const iCod = infoHeaders.find(h=>h.toUpperCase().includes('CÓDIGO')||h.toUpperCase().includes('CODIGO')||h.toUpperCase().includes('PRODUCT'))||infoHeaders[3];
     const refs = [...new Set(datosInfo.map(d=>(d[iRef]||'').trim()).filter(Boolean))].sort();
     const cods = [...new Set(datosInfo.map(d=>(d[iCod]||'').trim()).filter(Boolean))].sort();
+    const _prevRef=new Set(getMultiSel('wrapProdRef')), _prevCod=new Set(getMultiSel('wrapProdCod'));
     iniciarMultiDropGen('wrapProdRef','listProdRef',refs,'labelProdRef',filtrarProductos);
     iniciarMultiDropGen('wrapProdCod','listProdCod',cods,'labelProdCod',filtrarProductos);
+    // conservar los filtros que el usuario ya tenía elegidos
+    dropState['wrapProdRef'].selected=_prevRef; dropState['wrapProdCod'].selected=_prevCod;
+    [['labelProdRef',_prevRef,'Todas...'],['labelProdCod',_prevCod,'Todos...']].forEach(([id,set,todos])=>{
+      const e=document.getElementById(id); if(e) e.textContent=set.size===0?todos:set.size===1?[...set][0]:set.size+' selec.';
+    });
     filtrarProductos();
   } catch(e) { toast('Error cargando Productos: '+e.message,'error'); }
-  finally { mostrarOverlay(false); }
+  finally { if(!silencioso) mostrarOverlay(false); }
 }
 
 // ── ESTATUS (hoja INFO) ─────────────────────────────
@@ -2919,7 +3040,7 @@ async function validarPinElimNC(){
       filtrarProductos();
       // recarga en segundo plano con el CSV ya actualizado
       delete _fetchCache[CONFIG.URL_INFO]; delete _fetchCache[CONFIG.URL_SHEET1];
-      setTimeout(async()=>{ try{ await cargarSheet1(); filtrarTablaLineas(); _poblarDropCodTodos(); await cargarInfo(); }catch(e){} },1500);
+      setTimeout(async()=>{ try{ await cargarSheet1(); filtrarTablaLineas(); _poblarDropCodTodos(); await cargarInfo(true); }catch(e){} },1500);
     }
   }catch(e){ toast('Error de conexión: '+e.message,'error'); }
   finally{ mostrarOverlay(false); }
@@ -3312,7 +3433,16 @@ async function confirmarSubir(){
       status.className='text-xs font-bold text-center py-2 rounded-lg bg-green-50 text-green-700';
       status.textContent='Enviado. '+(json.msg||'');
       toast('Datos subidos OK','success');
-      setTimeout(()=>{cerrarModalSubir();datosInfo=[];cargarInfo();},1500);
+      setTimeout(async()=>{
+        cerrarModalSubir();
+        Object.keys(_fetchCache).forEach(k=>delete _fetchCache[k]);   // sin copias viejas
+        datosInfo=[];
+        try{
+          await cargarInfo(true);
+          await cargarSheet1(); filtrarTablaLineas(); _poblarDropCodTodos(); actualizarBadgeNotif();
+        }catch(e){}
+        [8000,25000].forEach(ms=>setTimeout(()=>sincronizarPendientes(true), ms));  // por si Google aún no publicó
+      },1500);
     }else{
       status.className='text-xs font-bold text-center py-2 rounded-lg bg-red-50 text-red-700';
       status.textContent='Error: '+(json.msg||'');
