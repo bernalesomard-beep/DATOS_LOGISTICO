@@ -298,9 +298,17 @@
 
           <div class="grid grid-cols-2 gap-4">
             <div>
-              <label class="block text-[11px] font-bold text-on-surface-variant uppercase mb-1.5">EAN 13</label>
-              <input id="campoEan" type="text" readonly
-                class="w-full border border-outline-variant rounded-lg px-3 py-2 text-body-md font-mono" placeholder="—"/>
+              <div class="flex items-center justify-between mb-1.5">
+                <label class="block text-[11px] font-bold text-on-surface-variant uppercase">EAN 13</label>
+                <label class="flex items-center gap-1 text-[11px] font-bold text-on-surface-variant cursor-pointer select-none">
+                  <input id="chkBloqEan" type="checkbox" checked onchange="aplicarBloqueoEan()" class="cursor-pointer"/>
+                  <span class="material-symbols-outlined" id="icoBloqEan" style="font-size:14px;">lock</span>
+                  <span id="txtBloqEan">Bloqueado</span>
+                </label>
+              </div>
+              <input id="campoEan" type="text" readonly inputmode="numeric" maxlength="13" autocomplete="off"
+                oninput="this.value=this.value.replace(/\D/g,'').slice(0,13)"
+                class="w-full border border-outline-variant rounded-lg px-3 py-2 text-body-md font-mono focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all" placeholder="—"/>
             </div>
             <div>
               <label class="block text-[11px] font-bold text-on-surface-variant uppercase mb-1.5">FACT. EMPQ. (FE)</label>
@@ -1997,6 +2005,15 @@ function actualizarConteoSeleccionados() {
 // ══════════════════════════════════════════════════
 //  FORMULARIO
 // ══════════════════════════════════════════════════
+// Check de bloqueo del EAN 13: activado = solo lectura, apagado = editable
+function aplicarBloqueoEan() {
+  const bloq = document.getElementById('chkBloqEan').checked;
+  document.getElementById('campoEan').readOnly = bloq;
+  document.getElementById('icoBloqEan').textContent = bloq ? 'lock' : 'lock_open';
+  document.getElementById('txtBloqEan').textContent = bloq ? 'Bloqueado' : 'Editable';
+  if (!bloq) document.getElementById('campoEan').focus();
+}
+
 function cargarEnFormulario(ref, cod) {
   seleccionarReferenciaFormulario(ref);
   setTimeout(()=>seleccionarCodigoFormulario(cod), 80);
@@ -2008,6 +2025,8 @@ function cargarParaEditar(idx) {
   seleccionarReferenciaFormulario(d['REFERENCIA']||'');
   setTimeout(()=>{
     seleccionarCodigoFormulario(d['CODIGO']||'');
+    // El EAN 13 guardado en DATOS manda sobre el de INFO (permite corregirlo)
+    if (d['EAN13']) document.getElementById('campoEan').value = d['EAN13'];
     document.getElementById('campoCuenta').value       = d['CUENTA']||'';
     document.getElementById('campoFecha').value        = d['FECHA']||'';
     document.getElementById('campoIngresadoPor').value = d['INGRESADO_POR']||'';
@@ -2097,6 +2116,7 @@ function limpiarFormulario() {
   });
   document.getElementById('campoCuenta').value='';
   referenciaSeleccionada=null; modoEdicion=false;
+  const _chkE=document.getElementById('chkBloqEan'); if(_chkE){ _chkE.checked=true; aplicarBloqueoEan(); }
   document.getElementById('labelFormRef').textContent='Seleccionar Referencia...';
   if(dropState['wrapFormRef']) dropState['wrapFormRef'].selected=null;
   resetCamposCodigo();
